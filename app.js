@@ -4196,7 +4196,7 @@ function signOutSession() {
      `cloud.access` mirrors it so the UI can hide what someone cannot do, and anything a
      person changes without the right to is put back rather than sent.
 
-   Roles: user (own + shared), manager (sees all, edits own + shared-with-edit), admin (all). */
+   Roles: user (own + shared), manager (own + their team's, full access; + shared), admin (all). */
 const cloud = {
   client: null,
   user: null,
@@ -4215,6 +4215,8 @@ const cloud = {
   access: new Map(),
   /* projectId -> owner email */
   owners: new Map(),
+  /* for a manager: emails of the Team members in their team (full access to their projects) */
+  team: new Set(),
 };
 
 const ROLE_LABELS = { admin: "Admin", manager: "Manager", user: "Team member" };
@@ -4340,10 +4342,24 @@ async function onSignedIn(user) {
 
   const { data: profile } = await cloud.client.from("profiles").select("role").eq("id", user.id).maybeSingle();
   cloud.role = (profile && profile.role) || "user";
+  await loadMyTeam();
 
   cloud.client.rpc("touch_last_seen").then(() => {}, () => {});
   await loadCloudProjects();
   debugLog(`signed in as ${email} (${cloud.role})`);
+}
+
+/* A manager has full access to the projects of their team (Settings → Teams, set by the admin). */
+async function loadMyTeam() {
+  cloud.team = new Set();
+  if (cloud.role !== "manager") return;
+  const { data, error } = await cloud.client.rpc("list_team_members");
+  if (error) {
+    debugLog(`team not loaded: ${error.message}`);
+    return;
+  }
+  (data || []).filter((row) => row.manager_email === currentSession.email)
+    .forEach((row) => cloud.team.add(row.member_email));
 }
 
 /* ---- projects created here that the server has not accepted yet ---- */
@@ -4404,7 +4420,9 @@ async function loadCloudProjects() {
     (Array.isArray(row.updates) ? row.updates : []).forEach((update) => updates.push({ ...update, projectId: row.id }));
     cloud.versions.set(row.id, row.updated_at);
     cloud.owners.set(row.id, row.owner_email);
-    cloud.access.set(row.id, row.owner_id === cloud.user.id || cloud.role === "admin"
+    const fullAccess = row.owner_id === cloud.user.id || cloud.role === "admin"
+      || (cloud.role === "manager" && cloud.team.has(String(row.owner_email || "").toLowerCase()));
+    cloud.access.set(row.id, fullAccess
       ? "owner"
       : myShares.get(row.id) === "edit" ? "edit" : "read");
   });
@@ -4660,7 +4678,9 @@ function renderProjectAccess() {
   line.hidden = false;
   line.textContent = mine
     ? "Your project"
-    : `Owner: ${userDisplayName(owner)} · ${access === "read" ? "View only" : "You can edit"}`;
+    : `Owner: ${userDisplayName(owner)} · ${access === "read" ? "View only"
+        : access === "edit" ? "You can edit"
+        : cloud.role === "admin" ? "Full access (admin)" : "Full access (your team)"}`;
   share.hidden = !canShareProject(projectId);
 }
 
@@ -4690,7 +4710,7 @@ async function renderShareList(projectId) {
     return;
   }
   if (!data.length) {
-    list.innerHTML = `<p class="muted">Not shared with anyone yet. Managers and the admin can always view it.</p>`;
+    list.innerHTML = `<p class="muted">Not shared with anyone yet. The owner's manager and the admin always have access.</p>`;
     return;
   }
 
@@ -4779,8 +4799,11 @@ function renderAccountPanel() {
 
   const note = cloud.enabled
     ? `Signed in with Google as <strong>${escapeHtml(ROLE_LABELS[cloud.role] || cloud.role)}</strong>.
-       Projects are saved to the shared database; you see your own, those shared with you${
-         cloud.role === "user" ? "" : ", and every other project as a " + (cloud.role === "admin" ? "admin" : "manager")}.`
+       Projects are saved to the shared database. ${
+         cloud.role === "admin" ? "You have full access to every project."
+         : cloud.role === "manager"
+           ? `You have full access to your own projects and your team's${cloud.team.size ? ` (${cloud.team.size} ${cloud.team.size === 1 ? "person" : "people"})` : " (no one in your team yet — the admin adds them)"}, and can open projects shared with you.`
+           : "You can create, edit and delete your own projects, and open those shared with you."}`
     : `Sign-in is your email alone — no password and no server, so this identifies you rather
        than protecting anything. Data stays in this browser.`;
 
@@ -4805,6 +4828,15 @@ function renderAccountPanel() {
         <button type="submit" class="primary-button">Add</button>
       </form>
       <div id="roleAssignments" class="share-list" style="margin-top:8px;"><p class="muted">Loading…</p></div>
+      <h3 class="settings-head">Teams <span class="muted">(admin only)</span></h3>
+      <p class="muted" style="font-size:0.8rem;margin-bottom:8px;">A manager has full access — edit, delete,
+        share — to the projects of the people in their team. Other projects only if shared with them.</p>
+      <form id="teamAddForm" class="share-form">
+        <select id="teamAddManager" aria-label="Manager"><option value="">Manager…</option></select>
+        <input type="email" id="teamAddMember" required placeholder="team.member@webengage.com" aria-label="Team member email" />
+        <button type="submit" class="primary-button">Add to team</button>
+      </form>
+      <div id="teamList" class="share-list" style="margin-top:8px;"><p class="muted">Loading…</p></div>
       <h3 class="settings-head">Users &amp; usage <span class="muted">(admin only)</span></h3>
       <div id="adminUsage" class="admin-usage"><p class="muted">Loading…</p></div>` : ""}`;
   document.getElementById("settingsSignOut").addEventListener("click", () => signOutSession());
@@ -4825,9 +4857,93 @@ function renderAccountPanel() {
       }
       assignRole(email, document.getElementById("roleAssignRole").value);
     });
+    document.getElementById("teamAddForm").addEventListener("submit", (event) => {
+      event.preventDefault();
+      const manager = document.getElementById("teamAddManager").value;
+      const member = document.getElementById("teamAddMember").value.trim().toLowerCase();
+      if (!manager) {
+        showAppError("Choose the manager first.");
+        return;
+      }
+      if (!isAllowedEmail(member)) {
+        showAppError(`Use a @${ALLOWED_EMAIL_DOMAIN} address.`);
+        return;
+      }
+      addTeamMember(manager, member);
+    });
     loadRoleAssignments();
     loadAdminUsage();
   }
+}
+
+/* Teams (wr_team_members): which Team members each manager has full access to. */
+async function loadTeams() {
+  const list = document.getElementById("teamList");
+  const select = document.getElementById("teamAddManager");
+  if (!list || !select) return;
+
+  const [teamsResult, rolesResult] = await Promise.all([
+    cloud.client.rpc("list_team_members"),
+    cloud.client.rpc("list_role_assignments"),
+  ]);
+  if (teamsResult.error) {
+    list.innerHTML = `<p class="auth-error">Teams unavailable (${escapeHtml(teamsResult.error.message)}).</p>`;
+    return;
+  }
+
+  const managers = (rolesResult.data || []).filter((row) => row.role === "manager").map((row) => row.email);
+  const picked = select.value;
+  select.innerHTML = `<option value="">Manager…</option>` + managers.map((email) =>
+    `<option value="${escapeHtml(email)}" ${email === picked ? "selected" : ""}>${escapeHtml(userDisplayName(email))}</option>`).join("");
+
+  const byManager = new Map(managers.map((email) => [email, []]));
+  (teamsResult.data || []).forEach((row) => {
+    if (!byManager.has(row.manager_email)) byManager.set(row.manager_email, []);
+    byManager.get(row.manager_email).push(row);
+  });
+  if (!byManager.size) {
+    list.innerHTML = `<p class="muted">No managers yet — give someone the Manager role above.</p>`;
+    return;
+  }
+
+  list.innerHTML = [...byManager.entries()].map(([manager, members]) => `
+    <div class="team-block">
+      <div class="team-head"><strong>${escapeHtml(userDisplayName(manager))}</strong>
+        <span class="muted">${escapeHtml(manager)}${managers.includes(manager) ? "" : " · no longer a manager"}</span></div>
+      ${members.length ? members.map((row) => `
+        <div class="share-row" data-manager="${escapeHtml(manager)}" data-member="${escapeHtml(row.member_email)}">
+          <span class="share-who"><strong>${escapeHtml(userDisplayName(row.member_email))}</strong>
+            <span class="muted">${escapeHtml(row.member_email)}${row.member_signed_in ? "" : " · not signed in yet"}</span></span>
+          <span></span>
+          <button type="button" class="row-remove team-remove">Remove</button>
+        </div>`).join("") : `<p class="muted team-empty">No one in this team yet.</p>`}
+    </div>`).join("");
+
+  list.querySelectorAll(".team-remove").forEach((button) => {
+    const row = button.closest(".share-row");
+    button.addEventListener("click", () => {
+      const { manager, member } = row.dataset;
+      if (confirm(`Take ${member} out of ${userDisplayName(manager)}'s team?`)) removeTeamMember(manager, member);
+    });
+  });
+}
+
+async function addTeamMember(manager, member) {
+  const { error } = await cloud.client.rpc("add_team_member", { manager, member });
+  if (error) {
+    showAppError(`Could not add to the team (${error.message}).`);
+  } else {
+    document.getElementById("teamAddMember").value = "";
+    showAppSuccess(`${member} is now in ${userDisplayName(manager)}'s team. It applies the next time they load the app.`);
+  }
+  loadTeams();
+}
+
+async function removeTeamMember(manager, member) {
+  const { error } = await cloud.client.rpc("remove_team_member", { manager, member });
+  if (error) showAppError(`Could not remove (${error.message}).`);
+  else showAppSuccess(`${member} taken out of ${userDisplayName(manager)}'s team.`);
+  loadTeams();
 }
 
 /* Roles by email (wr_role_assignments): the admin's list of managers and admins, including
@@ -4835,6 +4951,7 @@ function renderAccountPanel() {
 async function loadRoleAssignments() {
   const target = document.getElementById("roleAssignments");
   if (!target) return;
+  loadTeams();
 
   const { data, error } = await cloud.client.rpc("list_role_assignments");
   if (error) {

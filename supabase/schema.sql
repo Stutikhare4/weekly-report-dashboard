@@ -11,9 +11,11 @@
 -- table (uuid ids), and these names keep the two apart. Older tables are left untouched.
 --
 -- Roles
---   user     (default) sees and edits own projects + projects shared with them
---   manager  sees ALL projects (overview); edits only own / shared-with-edit
---   admin    sees and edits everything, changes roles, sees usage
+--   user     (default) creates, edits and deletes own projects; plus projects shared with them
+--   manager  everything a Team member can, plus FULL access (see, edit, delete, share) to the
+--            projects of the Team members in their team (wr_team_members). No default access to
+--            anyone else's projects.
+--   admin    full access to everything, changes roles and teams, sees usage
 --
 -- Every rule below is enforced by the database (row-level security). The app hides what a
 -- person cannot do, but that is convenience; this file is the control.
@@ -103,6 +105,17 @@ insert into public.wr_role_assignments (email, role, updated_by) values
   ('sachin.padikkala@webengage.com',  'manager', 'schema.sql')
 on conflict (email) do nothing;
 
+-- Which Team members belong to which manager, by email (set by the admin in Settings → Teams;
+-- works before either person has signed in). A person may be in more than one manager's team.
+create table if not exists public.wr_team_members (
+  manager_email  text not null,
+  member_email   text not null,
+  created_at     timestamptz not null default now(),
+  created_by     text,
+  primary key (manager_email, member_email)
+);
+alter table public.wr_team_members enable row level security;
+
 -- ============================================================ projects
 create table if not exists public.wr_projects (
   id           text primary key,                       -- the app's own project id
@@ -159,10 +172,19 @@ returns text language sql stable security definer set search_path = public as $$
   select access from public.wr_project_shares where project_id = pid and email = public.my_email();
 $$;
 
+-- True when the signed-in person is a manager and `member` is in their team.
+create or replace function public.manages(member text)
+returns boolean language sql stable security definer set search_path = public as $$
+  select public.my_role() = 'manager'
+     and exists (select 1 from public.wr_team_members
+                 where manager_email = public.my_email() and member_email = lower(member));
+$$;
+
 create or replace function public.can_read_project(pid text)
 returns boolean language sql stable security definer set search_path = public as $$
-  select public.my_role() in ('admin', 'manager')
-      or exists (select 1 from public.wr_projects where id = pid and owner_id = auth.uid())
+  select public.is_admin()
+      or exists (select 1 from public.wr_projects
+                 where id = pid and (owner_id = auth.uid() or public.manages(owner_email)))
       or public.share_access(pid) is not null;
 $$;
 
@@ -173,10 +195,12 @@ returns boolean language sql stable security definer set search_path = public as
       or public.share_access(pid) = 'edit';
 $$;
 
+-- Full control of a project (used for its shares): owner, admin, or the owner's manager.
 create or replace function public.owns_project(pid text)
 returns boolean language sql stable security definer set search_path = public as $$
   select public.is_admin()
-      or exists (select 1 from public.wr_projects where id = pid and owner_id = auth.uid());
+      or exists (select 1 from public.wr_projects
+                 where id = pid and (owner_id = auth.uid() or public.manages(owner_email)));
 $$;
 
 -- ============================================================ policies
@@ -200,22 +224,24 @@ drop policy if exists "projects delete" on public.wr_projects;
 -- "new row violates row-level security policy" (found Dec 2026: a Team member's new project
 -- never saved). Admins were unaffected because is_admin() needs no lookup.
 create policy "projects select" on public.wr_projects for select to authenticated
-  using (owner_id = auth.uid() or public.my_role() in ('admin', 'manager')
+  using (owner_id = auth.uid() or public.is_admin() or public.manages(owner_email)
          or public.share_access(id) is not null);
 create policy "projects insert" on public.wr_projects for insert to authenticated
   with check (owner_id = auth.uid());
+-- One rule for every role: owner, admin, the owner's manager, or shared "can edit".
 create policy "projects update" on public.wr_projects for update to authenticated
-  using (owner_id = auth.uid() or public.is_admin() or public.share_access(id) = 'edit')
-  with check (owner_id = auth.uid() or public.is_admin() or public.share_access(id) = 'edit');
+  using (owner_id = auth.uid() or public.is_admin() or public.manages(owner_email)
+         or public.share_access(id) = 'edit')
+  with check (owner_id = auth.uid() or public.is_admin() or public.manages(owner_email)
+              or public.share_access(id) = 'edit');
 create policy "projects delete" on public.wr_projects for delete to authenticated
-  using (owner_id = auth.uid() or public.is_admin());
+  using (owner_id = auth.uid() or public.is_admin() or public.manages(owner_email));
 
 -- Shares: the owner (or admin) manages them; a person can see the shares naming them.
 drop policy if exists "shares select" on public.wr_project_shares;
 drop policy if exists "shares write"  on public.wr_project_shares;
 create policy "shares select" on public.wr_project_shares for select to authenticated
-  using (public.owns_project(project_id) or email = public.my_email()
-         or public.my_role() = 'manager');
+  using (public.owns_project(project_id) or email = public.my_email());
 create policy "shares write" on public.wr_project_shares for all to authenticated
   using (public.owns_project(project_id)) with check (public.owns_project(project_id));
 
@@ -229,6 +255,8 @@ revoke all on public.profiles, public.wr_projects, public.wr_project_shares, pub
               public.access_rules, public.bootstrap_admins from anon;
 -- Read and written only through assign_role() / list_role_assignments().
 revoke all on public.wr_role_assignments from anon, authenticated;
+-- Read and written only through add_team_member() / remove_team_member() / list_team_members().
+revoke all on public.wr_team_members from anon, authenticated;
 revoke insert, update, delete on public.profiles from authenticated;
 grant select on public.profiles, public.access_rules to authenticated;
 grant select, insert, update, delete on public.wr_projects, public.wr_project_shares to authenticated;
@@ -396,6 +424,53 @@ begin
 end;
 $$;
 grant execute on function public.list_role_assignments() to authenticated;
+
+-- Teams (admin only): put a Team member in a manager's team, or take them out.
+create or replace function public.add_team_member(manager text, member text)
+returns void language plpgsql security definer set search_path = public as $$
+declare
+  m   text := lower(trim(manager));
+  t   text := lower(trim(member));
+  dom text := (select lower(allowed_domain) from public.access_rules where id = 1);
+begin
+  if not public.is_admin() then raise exception 'only an admin may change teams'; end if;
+  if m = t then raise exception 'a manager cannot be in their own team'; end if;
+  if m not like '%@' || dom or t not like '%@' || dom then
+    raise exception 'only company addresses can be in a team';
+  end if;
+  if coalesce((select role from public.wr_role_assignments where email = m),
+              (select role from public.profiles where email = m)) is distinct from 'manager' then
+    raise exception '% is not a manager', m;
+  end if;
+  insert into public.wr_team_members (manager_email, member_email, created_by)
+  values (m, t, public.my_email())
+  on conflict do nothing;
+end;
+$$;
+grant execute on function public.add_team_member(text, text) to authenticated;
+
+create or replace function public.remove_team_member(manager text, member text)
+returns void language plpgsql security definer set search_path = public as $$
+begin
+  if not public.is_admin() then raise exception 'only an admin may change teams'; end if;
+  delete from public.wr_team_members
+  where manager_email = lower(trim(manager)) and member_email = lower(trim(member));
+end;
+$$;
+grant execute on function public.remove_team_member(text, text) to authenticated;
+
+-- The admin sees every team; a manager sees their own (the app uses it to know whose projects
+-- they have full access to). Team members get nothing.
+create or replace function public.list_team_members()
+returns table (manager_email text, member_email text, member_signed_in boolean)
+language sql stable security definer set search_path = public as $$
+  select t.manager_email, t.member_email,
+         exists (select 1 from public.profiles p where p.email = t.member_email)
+  from public.wr_team_members t
+  where public.is_admin() or (public.my_role() = 'manager' and t.manager_email = public.my_email())
+  order by t.manager_email, t.member_email;
+$$;
+grant execute on function public.list_team_members() to authenticated;
 
 -- Apply the assignments to anyone who signed in before they were made (e.g. the three seeded
 -- managers, if they had already signed in as Team members).

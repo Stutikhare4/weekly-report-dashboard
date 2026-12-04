@@ -4322,8 +4322,34 @@ small,
   vertical-align: top;
 }
 
+/* Settings → Teams: manager picker first, then the member's email. */
+#teamAddForm {
+  grid-template-columns: minmax(140px, auto) minmax(0, 1fr) auto;
+}
+
+.team-block {
+  display: grid;
+  gap: 6px;
+  padding: 10px;
+  border: 1px solid var(--border-soft);
+  border-radius: 10px;
+}
+
+.team-head {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  align-items: baseline;
+}
+
+.team-head .muted,
+.team-empty {
+  font-size: 12px;
+}
+
 @media (max-width: 560px) {
   .share-form,
+  #teamAddForm,
   .share-row {
     grid-template-columns: 1fr;
   }

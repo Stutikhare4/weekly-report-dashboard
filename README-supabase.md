@@ -8,8 +8,8 @@ Project: `dkiqptehifzxwejsduhy` — URL and publishable key are already in `supa
 | | Sees | Creates | Edits | Deletes | Shares |
 |---|---|---|---|---|---|
 | **Team member** (default) | own + shared with them | ✓ | own + shared *can edit* | own | own |
-| **Manager** | **every project** | ✓ | own + shared *can edit* | own | own |
-| **Admin** | every project | ✓ | every project | every project | every project, plus roles and usage |
+| **Manager** | own + **their team's** + shared with them | ✓ | own + **their team's** + shared *can edit* | own + their team's | own + their team's |
+| **Admin** | every project | ✓ | every project | every project | every project, plus roles, teams and usage |
 
 The database enforces all of it (row-level security in `supabase/schema.sql`); the app only
 hides what someone cannot do. Anyone listed in `bootstrap_admins` (stuti.khare@webengage.com)
@@ -17,6 +17,10 @@ becomes admin on first sign-in. People are listed and given a role **by email** 
 roles** (admin only: Team member, Manager or Admin) — this works before the person has ever signed in, and removing them makes
 them a Team member again. Everyone not listed is a Team member. The first three managers
 (Shaharyar Zaidi, Pritesh Burngule, Sachin Padikkala) are seeded by `schema.sql`.
+
+**Teams** (Settings → Teams, admin only): pick a manager and add Team members by email. That
+manager then has full access (edit, delete, share) to those people's projects. A person can be
+in more than one team; it works before either of them has signed in.
 
 ## 1. Create the tables
 **SQL Editor → New query** → paste all of `supabase/schema.sql` → **Run**. Safe to re-run.

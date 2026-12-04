@@ -75,6 +75,15 @@ also updates `profiles.role` for anyone already signed in, so roles can be given
 first signs in. `set_user_role()` (the Users & usage dropdown) goes through it too. Seeded with
 three managers via `on conflict do nothing`, so re-running `schema.sql` never undoes an in-app
 change. UI: Settings → People & roles (`loadRoleAssignments` / `assignRole` / `removeRole` → `remove_role()`); Team members can be listed ahead of sign-in too.
+`wr_team_members` (manager_email, member_email) is a manager's team: `manages(owner_email)` gives
+that manager full access (update/delete policies, and shares via `owns_project`) to those
+people's projects (see, edit, delete, share). Managers have no default access to anyone
+else's projects — only their own, their team's, and shares. Written only by the admin via
+`add_team_member` / `remove_team_member`; `list_team_members()` returns all teams to the admin
+and a manager's own team to that manager (the app loads it into `cloud.team` at sign-in and
+marks those projects `"owner"` in `cloud.access`). UI: Settings → Teams (`loadTeams`).
+Policies compare the row's own columns (`owner_id`, `owner_email`), never look the row up in
+`wr_projects` — that lookup can't see a row being inserted and broke every non-admin insert.
 The `wr_` prefix exists because this Supabase project already held an unrelated `projects`
 table (uuid ids) and a `profiles` table from an earlier setup; `schema.sql` upgrades `profiles`
 in place and never touches the old `projects`. Supabase Auth: Google provider (client in GCP
