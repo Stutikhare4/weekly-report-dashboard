@@ -69,12 +69,12 @@ who may do what (RLS), the app only mirrors it. Empty config → the local email
 `project` JSONB + `updates` JSONB array of its weeks, `owner_id`, `updated_at`),
 `wr_project_shares` (project_id, email, `read`|`edit` — by email, so it works before the person
 signs in), `wr_activity_log` (written by triggers; feeds `admin_usage()`).
-`wr_role_assignments` (email → manager|admin; no row = Team member) is the record of roles: it
+`wr_role_assignments` (email → user|manager|admin; people with no row are Team members too) is the record of roles: it
 is read by `handle_new_user` at sign-up and written only by `assign_role(email, role)`, which
 also updates `profiles.role` for anyone already signed in, so roles can be given before a person
 first signs in. `set_user_role()` (the Users & usage dropdown) goes through it too. Seeded with
 three managers via `on conflict do nothing`, so re-running `schema.sql` never undoes an in-app
-change. UI: Settings → Managers & roles (`loadRoleAssignments` / `assignRole`).
+change. UI: Settings → People & roles (`loadRoleAssignments` / `assignRole` / `removeRole` → `remove_role()`); Team members can be listed ahead of sign-in too.
 The `wr_` prefix exists because this Supabase project already held an unrelated `projects`
 table (uuid ids) and a `profiles` table from an earlier setup; `schema.sql` upgrades `profiles`
 in place and never touches the old `projects`. Supabase Auth: Google provider (client in GCP
@@ -88,6 +88,15 @@ diffs against the snapshots and inserts / updates / deletes only what changed. U
 conditional on `updated_at` (optimistic concurrency): a concurrent save by someone else makes
 ours affect 0 rows, and the app reloads instead of overwriting. Changes to a project the person
 may not edit/delete are reverted from the snapshot, not sent (`restoreProject`).
+
+**Policies must not look up the row they guard (Dec 2026 bug).** The `wr_projects` policies
+compare the row's own `owner_id` with `auth.uid()`. They used to call `can_read_project(id)`,
+which queries `wr_projects` — and a query cannot see a row its own statement is inserting, so
+every non-admin's `insert … select` failed with "new row violates row-level security policy".
+Admins passed through `is_admin()`. **Projects created here and not yet accepted** are kept by id
+in localStorage (`wr-pending-creates`, per user) and carried through `loadCloudProjects()`, so a
+reload no longer wipes them; failed pushes retry every 30s and the banner no longer says
+"reload to retry" (a reload re-reads the server's copy).
 
 `cloud.ready` gates every push until the first load finishes, so leftover local-only data can
 never be uploaded at sign-in. Refresh happens on window focus and every 60s, skipped while
@@ -123,6 +132,21 @@ updates that plan's tasks (status, owner, comments, completed date).
   suggest, <0.85 flagged "Check"; domain column narrows ties. A title that exists in several
   places (SDK Set Up per platform, Email setup in staging and production) is offered as one
   "all N" option plus each individually. Forwarded copies are never targets.
+- **Word reports (.docx)** — the team's real reports are Google Docs, one table per week
+  ("Weekly Status Report (23/1 - 31/1)") with label rows and bullet sections. `readDocxReport()`
+  (JSZip, loaded on demand) turns "What we've accomplished" bullets into completed rows dated to
+  the week's end, "What's blocked" into blocked, "What's next" into pending, one-line items
+  ("Dashboard Demo: TBD") into their own rows, and Project name / Platforms / Kick-off / Go-live
+  into `importState.meta`, shown above the rows with a warning if the report names a platform
+  the project's scope lacks. Weeks apply in order. Tested on the Sternx report (7 weeks).
+- Sentence matching: stopwords, `mentionedPlatforms()` ("for Android and iOS" → those tasks,
+  as an `ids:` value), and task-name coverage inside a sentence capped at 0.8 so it shows as
+  "Check". **The importer's scorer is `importSimilarity`** — it was once called `similarity`,
+  which collided with the template-sync function of that name further down the file and was
+  silently replaced by it (function declarations hoist; the last one wins).
+- **Completed is final in an import too**: a later row never reopens a completed task (one
+  completed in the app included), and a second "completed" keeps the first date.
+- Status words: future tense ("will be done", "needs to") is pending, "on going" in progress.
 - Unmatched rows are skipped by default; "+ Add as a new task" appends to the current week.
   Apply is one ordinary edit (`saveState`), synced like any other.
 

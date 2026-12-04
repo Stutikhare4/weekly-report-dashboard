@@ -4611,3 +4611,24 @@ small,
     grid-template-columns: 1fr;
   }
 }
+
+.import-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--card-primary) 5%, transparent);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.import-warning {
+  margin: 0;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: rgba(245, 158, 11, 0.12);
+  color: #a15c07;
+  font-size: 12px;
+}

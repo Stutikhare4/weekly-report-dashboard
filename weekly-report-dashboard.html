@@ -4626,6 +4626,27 @@ small,
   }
 }
 
+.import-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--card-primary) 5%, transparent);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.import-warning {
+  margin: 0;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: rgba(245, 158, 11, 0.12);
+  color: #a15c07;
+  font-size: 12px;
+}
+
     </style>
     </head>
   <body>
@@ -9800,6 +9821,34 @@ async function onSignedIn(user) {
   debugLog(`signed in as ${email} (${cloud.role})`);
 }
 
+/* ---- projects created here that the server has not accepted yet ---- */
+
+/* Loading replaces the in-memory projects with the server's, so a project created in this
+   browser whose first save failed would vanish on reload (Dec 2026: a Team member's new
+   project, rejected by a policy bug, would have been lost to "reload to retry"). Their ids are
+   remembered per user until the insert succeeds, and loading keeps them. */
+const PENDING_CREATES_KEY = "wr-pending-creates";
+
+function readPendingCreates(email) {
+  try {
+    const all = JSON.parse(localStorage.getItem(PENDING_CREATES_KEY) || "{}");
+    return new Set(all[email] || []);
+  } catch (error) {
+    return new Set();
+  }
+}
+
+function writePendingCreates(email, ids) {
+  try {
+    const all = JSON.parse(localStorage.getItem(PENDING_CREATES_KEY) || "{}");
+    if (ids.size) all[email] = [...ids];
+    else delete all[email];
+    localStorage.setItem(PENDING_CREATES_KEY, JSON.stringify(all));
+  } catch (error) {
+    debugLog(`could not record pending projects: ${error.message}`);
+  }
+}
+
 /* ---- reading ---- */
 
 async function loadCloudProjects() {
@@ -9835,14 +9884,27 @@ async function loadCloudProjects() {
       : myShares.get(row.id) === "edit" ? "edit" : "read");
   });
 
+  /* Projects created here and not yet accepted by the server stay (see readPendingCreates). */
+  const pending = readPendingCreates(me);
+  const serverIds = new Set(projects.map((project) => project.id));
+  const carried = state.projects.filter((project) => pending.has(project.id) && !serverIds.has(project.id));
+  const carriedIds = new Set(carried.map((project) => project.id));
+  const carriedUpdates = state.updates.filter((update) => carriedIds.has(update.projectId));
+
   state.projects = projects;
   state.updates = updates;
   state = ensureDefaults(state);
   state.projects.forEach((project) => cloud.synced.set(project.id, projectPayload(project.id)));
+  if (carried.length) {
+    state.projects.push(...carried);
+    state.updates.push(...carriedUpdates);
+    carried.forEach((project) => cloud.access.set(project.id, "owner"));
+  }
   cloud.ready = true;
   /* Saved before the "arrivals go to the end" rule? Put it right; editable projects only, and
      the change is synced like any other edit. */
   realignAllProjects();
+  if (carried.length) scheduleCloudSave();
 
   saveLocalOnly();
   if (uiState.projectId && !cloud.access.has(uiState.projectId)) {
@@ -9961,6 +10023,11 @@ async function pushCloudChanges() {
       const weeks = updates.map(({ projectId, ...rest }) => rest);
 
       if (!cloud.synced.has(project.id)) {
+        const pending = readPendingCreates(currentSession.email);
+        if (!pending.has(project.id)) {
+          pending.add(project.id);
+          writePendingCreates(currentSession.email, pending);
+        }
         const { data, error } = await cloud.client.from("wr_projects")
           .insert({ id: project.id, owner_id: cloud.user.id, owner_email: currentSession.email, project: body, updates: weeks })
           .select("updated_at").single();
@@ -9972,6 +10039,9 @@ async function pushCloudChanges() {
         cloud.access.set(project.id, "owner");
         cloud.owners.set(project.id, currentSession.email);
         cloud.synced.set(project.id, payload);
+        const accepted = readPendingCreates(currentSession.email);
+        accepted.delete(project.id);
+        writePendingCreates(currentSession.email, accepted);
         continue;
       }
 
@@ -10007,7 +10077,10 @@ async function pushCloudChanges() {
     return;
   }
   if (failures.length) {
-    showAppError(`Some changes did not reach the server (${failures[0]}). They are kept in this browser; reload to retry.`);
+    /* Never "reload to retry": a reload re-reads the server's copy. Retry from here instead. */
+    showAppError(`Some changes did not reach the server yet (${failures[0]}). They are kept in this browser and retried automatically — keep this tab open until this message stops appearing.`);
+    clearTimeout(cloud.retryTimer);
+    cloud.retryTimer = setTimeout(() => pushCloudChanges(), 30000);
   }
   if (reverted) {
     saveLocalOnly();
@@ -10193,12 +10266,14 @@ function renderAccountPanel() {
       <button type="button" id="settingsSignOut" class="ghost-button">Sign out</button>
     </div>
     ${cloud.enabled && cloud.role === "admin" ? `
-      <h3 class="settings-head">Managers &amp; roles <span class="muted">(admin only)</span></h3>
-      <p class="muted" style="font-size:0.8rem;margin-bottom:8px;">Everyone not listed here is a Team member.
-        Works for people who have not signed in yet — the role applies on their first sign-in.</p>
+      <h3 class="settings-head">People &amp; roles <span class="muted">(admin only)</span></h3>
+      <p class="muted" style="font-size:0.8rem;margin-bottom:8px;">Add people ahead of their first sign-in and
+        choose their role — it applies when they sign in. Anyone with a @${escapeHtml(ALLOWED_EMAIL_DOMAIN)} address
+        can still sign in as a Team member without being listed.</p>
       <form id="roleAssignForm" class="share-form">
         <input type="email" id="roleAssignEmail" required placeholder="name.surname@webengage.com" aria-label="Email" />
         <select id="roleAssignRole" aria-label="Role">
+          <option value="user">Team member</option>
           <option value="manager">Manager</option>
           <option value="admin">Admin</option>
         </select>
@@ -10208,6 +10283,13 @@ function renderAccountPanel() {
       <h3 class="settings-head">Users &amp; usage <span class="muted">(admin only)</span></h3>
       <div id="adminUsage" class="admin-usage"><p class="muted">Loading…</p></div>` : ""}`;
   document.getElementById("settingsSignOut").addEventListener("click", () => signOutSession());
+  /* The Data & Backup notice was written for local-only mode; say what is true when synced. */
+  const storage = document.querySelector(".storage-warning");
+  if (storage && cloud.enabled) {
+    storage.innerHTML = `<strong>Projects are saved to the shared database.</strong> Every change is saved
+      automatically and is there on any browser or device you sign in from. Deletions inside the app are
+      immediate and cannot be undone — export a backup before large changes if you want a copy.`;
+  }
   if (cloud.enabled && cloud.role === "admin") {
     document.getElementById("roleAssignForm").addEventListener("submit", (event) => {
       event.preventDefault();
@@ -10235,7 +10317,7 @@ async function loadRoleAssignments() {
     return;
   }
   if (!data || !data.length) {
-    target.innerHTML = `<p class="muted">No managers yet.</p>`;
+    target.innerHTML = `<p class="muted">Nobody listed yet.</p>`;
     return;
   }
 
@@ -10246,6 +10328,7 @@ async function loadRoleAssignments() {
       ${row.email === currentSession.email
         ? `<span class="muted">${escapeHtml(ROLE_LABELS[row.role] || row.role)} (you)</span><span></span>`
         : `<select class="share-access role-change" aria-label="Role for ${escapeHtml(row.email)}">
+            <option value="user" ${row.role === "user" ? "selected" : ""}>Team member</option>
             <option value="manager" ${row.role === "manager" ? "selected" : ""}>Manager</option>
             <option value="admin" ${row.role === "admin" ? "selected" : ""}>Admin</option>
           </select>
@@ -10258,9 +10341,17 @@ async function loadRoleAssignments() {
     if (select) select.addEventListener("change", () => assignRole(email, select.value));
     const remove = row.querySelector(".role-remove");
     if (remove) remove.addEventListener("click", () => {
-      if (confirm(`Make ${email} a Team member again?`)) assignRole(email, "user");
+      if (confirm(`Remove ${email} from the list? They can still sign in as a Team member.`)) removeRole(email);
     });
   });
+}
+
+async function removeRole(email) {
+  const { error } = await cloud.client.rpc("remove_role", { target_email: email });
+  if (error) showAppError(`Could not remove (${error.message}).`);
+  else showAppSuccess(`${email} removed from the list.`);
+  loadRoleAssignments();
+  loadAdminUsage();
 }
 
 async function assignRole(email, role) {
@@ -10270,9 +10361,7 @@ async function assignRole(email, role) {
   } else {
     const input = document.getElementById("roleAssignEmail");
     if (input) input.value = "";
-    showAppSuccess(role === "user"
-      ? `${email} is a Team member again.`
-      : `${email} is now ${ROLE_LABELS[role]}. It applies the next time they load the app.`);
+    showAppSuccess(`${email} is now ${ROLE_LABELS[role]}. It applies the next time they load the app.`);
   }
   loadRoleAssignments();
   loadAdminUsage();
@@ -10361,6 +10450,18 @@ async function loadAdminUsage() {
    4. Apply — one ordinary edit, saved and synced like any other */
 
 const XLSX_URL = "https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js";
+const JSZIP_URL = "https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js";
+
+function loadScriptOnce(url, globalName) {
+  if (window[globalName]) return Promise.resolve(window[globalName]);
+  return new Promise((resolve, reject) => {
+    const script = document.createElement("script");
+    script.src = url;
+    script.onload = () => (window[globalName] ? resolve(window[globalName]) : reject(new Error("library did not load")));
+    script.onerror = () => reject(new Error("could not download the file reader — check your connection"));
+    document.head.append(script);
+  });
+}
 
 const IMPORT_FIELDS = [
   { key: "task", label: "Task", required: true, pattern: /task|activit|item|deliverable|description|particular|action|milestone/ },
@@ -10408,10 +10509,15 @@ async function handleImportFile(file) {
   const body = document.getElementById("importBody");
   body.querySelector(".import-status").textContent = "Reading the file…";
   try {
-    const XLSX = await loadXlsxLibrary();
     const buffer = await file.arrayBuffer();
-    importState.workbook = XLSX.read(buffer, { type: "array", cellDates: false });
     importState.fileName = file.name;
+    if (/\.docx$/i.test(file.name)) {
+      await readDocxReport(buffer);
+      renderImportStep();
+      return;
+    }
+    const XLSX = await loadXlsxLibrary();
+    importState.workbook = XLSX.read(buffer, { type: "array", cellDates: false });
     const tabs = importState.workbook.SheetNames;
     /* Tabs are usually one per week, newest last — the latest status. */
     importState.tab = tabs[tabs.length - 1];
@@ -10465,6 +10571,12 @@ function guessMapping(headers) {
 /* Rows from the chosen tab (or every tab, in order, so later tabs win), as objects keyed by
    field, using the header *names* in the mapping so tabs with shifted columns still line up. */
 function prepareImportRows({ guess = false } = {}) {
+  if (importState.kind === "docx") {
+    const weeks = importState.tab === "*" ? importState.docWeeks : importState.docWeeks.filter((week) => week.label === importState.tab);
+    importState.rows = weeks.flatMap((week) => week.rows);
+    importState.matches = importState.rows.map((row) => suggestMatch(row));
+    return;
+  }
   const tabs = importState.tab === "*" ? importState.workbook.SheetNames : [importState.tab];
   const rows = [];
   let headersSeen = [];
@@ -10510,7 +10622,9 @@ function mapImportStatus(text) {
   const value = String(text || "").toLowerCase().trim();
   if (!value) return null;
   if (/not\s*started|yet\s*to\s*start|\bna\b|\btbd\b|not\s*yet/.test(value)) return "not started";
-  if (/not\s*(done|complete)|incomplete|pending|to\s*do|todo|\bopen\b|await|waiting/.test(value)) return "pending";
+  /* "Will be done after integration" is a plan, not a completion. */
+  if (/not\s*(done|complete)|incomplete|pending|to\s*do|todo|\bopen\b|await|waiting|will\s+be|to\s+be\b|needs?\s+to|planned/.test(value)) return "pending";
+  if (/on\s*-?\s*going/.test(value)) return "in progress";
   if (/block|on\s*hold|\bhold\b|stuck/.test(value)) return "blocked";
   if (/delay|overdue|\blate\b/.test(value)) return "delayed";
   if (/progress|\bwip\b|ongoing|started|working|in-progress|partial/.test(value)) return "in progress";
@@ -10559,7 +10673,7 @@ const IMPORT_SYNONYMS = { integration: "setup", integrate: "setup", integrated: 
   kickoff: "kick", kick: "kick", meeting: "call", call: "call" };
 const importStem = (word) => {
   if (IMPORT_SYNONYMS[word]) return IMPORT_SYNONYMS[word];
-  return word.length > 5 ? word.replace(/(isation|ization|ised|ized|ise|ize|ation|ing|ed|es)$/, "") : word;
+  return word.length > 5 ? word.replace(/(isation|ization|ised|ized|ise|ize|ation|ing|ed|es|e)$/, "") : word;
 };
 const importWords = (text) => String(text || "").toLowerCase().replace(/&/g, " and ")
   .replace(/set\s*-?\s*up/g, "setup").replace(/kick\s*-?\s*off/g, "kickoff")
@@ -10574,21 +10688,44 @@ function importTargets(projectId) {
   weeks.forEach((week, index) => {
     (week.tasks || []).forEach((task) => {
       if (task.copiedFromTaskId) return;
-      targets.push({ task, week, weekNumber: index + 1, words: importWords(task.title), domain: importWords(task.domain) });
+      targets.push({ task, week, weekNumber: index + 1, words: importWords(task.title),
+        domain: String(task.domain || "").trim().toLowerCase() });
     });
   });
   return targets;
 }
 
-function similarity(left, right) {
+/* Filler in report sentences ("SDK Integration for Android and iOS has been completed"). */
+const IMPORT_STOPWORDS = new Set(["ha", "has", "been", "the", "to", "for", "and", "of", "on", "with", "is", "are", "be",
+  "need", "needs", "by", "at", "in", "an", "their", "our", "both", "it", "as", "from", "will", "this", "that", "per",
+  "android", "io", "ios", "web", "app", "websit", "webapp", "complet", "done", "shar"]);
+
+function importSimilarity(left, right) {
   if (!left || !right) return 0;
   if (left === right || left.replace(/ /g, "") === right.replace(/ /g, "")) return 1;
   if (left.includes(right) || right.includes(left)) return 0.85;
-  const a = new Set(left.split(" ").filter((word) => word.length > 1));
-  const b = new Set(right.split(" ").filter((word) => word.length > 1));
+  const words = (text) => new Set(text.split(" ").filter((word) => word.length > 1 && !IMPORT_STOPWORDS.has(word)));
+  const a = words(left);
+  const b = words(right);
   if (!a.size || !b.size) return 0;
   const shared = [...a].filter((word) => b.has(word)).length;
-  return shared / new Set([...a, ...b]).size;
+  const jaccard = shared / new Set([...a, ...b]).size;
+  /* A task name found inside a longer sentence. Capped below "matched" (0.85) so a sentence
+     match is always shown as "Check" for a person to confirm. */
+  const coverage = (b.size >= 2 || [...b][0].length >= 6) ? (shared / b.size) * 0.8 : 0;
+  return Math.max(jaccard, coverage);
+}
+
+/* Platforms a sentence or a domain cell names: "for Android and iOS", "Webapp SDK Setup". */
+function mentionedPlatforms(text) {
+  const value = String(text || "").toLowerCase();
+  const found = [];
+  if (/\bandroid\b/.test(value)) found.push("android");
+  if (/\bios\b/.test(value)) found.push("ios");
+  if (/web\s*-?\s*app/.test(value)) found.push("web app");
+  if (/\bwebsite\b|\bweb\b(?!\s*-?\s*app)(?!\s*push)/.test(value)) found.push("website");
+  if (/\bcrm\b|rest\s*api/.test(value)) found.push("rest api");
+  return found;
 }
 
 /* A suggestion is a list of task ids (several when one title exists per domain and the sheet
@@ -10599,16 +10736,21 @@ function suggestMatch(row) {
   const domain = importWords(row.domain);
 
   let best = 0;
-  targets.forEach((target) => { best = Math.max(best, similarity(words, target.words)); });
+  targets.forEach((target) => { best = Math.max(best, importSimilarity(words, target.words)); });
   if (best < 0.5) return { value: "skip", confidence: 0 };
 
-  const top = targets.filter((target) => similarity(words, target.words) === best);
+  const top = targets.filter((target) => importSimilarity(words, target.words) === best);
   let chosen = top;
-  if (domain) {
+  const mentions = mentionedPlatforms(`${row.domain || ""} ${row.task}`);
+  if (mentions.length) {
+    const byDomain = top.filter((target) => mentions.includes(target.domain));
+    if (byDomain.length) chosen = byDomain;
+  } else if (domain) {
     const byDomain = top.filter((target) => target.domain && (target.domain.includes(domain) || domain.includes(target.domain)));
     if (byDomain.length) chosen = byDomain;
   }
-  const value = chosen.length === 1 ? chosen[0].task.id : `title:${chosen[0].words}`;
+  /* One task, or the exact set the row names ("ids:" — e.g. SDK Set Up for Android and iOS). */
+  const value = chosen.length === 1 ? chosen[0].task.id : `ids:${chosen.map((target) => target.task.id).join(",")}`;
   return { value, confidence: best };
 }
 
@@ -10624,6 +10766,11 @@ function importOptionsHtml(selected) {
     `<option value="skip" ${selected === "skip" ? "selected" : ""}>— Skip this row —</option>`,
     `<option value="new" ${selected === "new" ? "selected" : ""}>+ Add as a new task</option>`,
   ];
+  if (String(selected).startsWith("ids:")) {
+    const picked = selected.slice(4).split(",").map((id) => targets.find((target) => target.task.id === id)).filter(Boolean);
+    const label = picked.map((target) => `${target.task.title}${target.task.domain ? ` (${target.task.domain})` : ""}`).join(" + ");
+    options.push(`<option value="${escapeHtml(selected)}" selected>${escapeHtml(label)}</option>`);
+  }
   [...byTitle.values()].forEach((group) => {
     if (group.length > 1) {
       const value = `title:${group[0].words}`;
@@ -10639,7 +10786,130 @@ function importOptionsHtml(selected) {
   return options.join("");
 }
 
+/* ---- Word (.docx) weekly reports ---- */
+
+/* The team's Google Docs reports are one table per week: "Weekly Status Report (23/1 - 31/1)",
+   label rows (Project name, Status, Platforms, Kick-off call, Go-Live) and sections of bullets —
+   "What we've accomplished" (done that week), "What's blocked", "What's next" (still to do) —
+   plus single-line items like "Dashboard Demo: TBD". Each bullet becomes a row with the status
+   its section implies, dated to that week's end; weeks are applied in order, so an item that
+   was "next" one week and "accomplished" the next ends completed. */
+const DOCX_SECTIONS = [
+  { key: "done", pattern: /accomplish|completed this|what.*done/, status: "Done" },
+  { key: "blocked", pattern: /block/, status: "Blocked" },
+  { key: "next", pattern: /next|upcoming|planned for/, status: "Pending" },
+];
+const DOCX_META = { "project name": "name", "status": "status", "platforms to be integrated": "platforms", "platforms": "platforms",
+  "kick-off call": "kickoff", "kickoff call": "kickoff", "kick off call": "kickoff", "integration start date": "start",
+  "go-live": "goLive", "go live": "goLive", "subscription start date": "subscription", "actions": "skip", "journeys planned": "journeys" };
+
+async function readDocxReport(buffer) {
+  const JSZip = await loadScriptOnce(JSZIP_URL, "JSZip");
+  const zip = await JSZip.loadAsync(buffer);
+  const entry = zip.file("word/document.xml");
+  if (!entry) throw new Error("this .docx has no document body");
+  const doc = new DOMParser().parseFromString(await entry.async("string"), "application/xml");
+  const W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+  const kids = (node, name) => [...node.childNodes].filter((child) => child.localName === name && child.namespaceURI === W);
+  const paragraphs = (cell) => [...cell.getElementsByTagNameNS(W, "p")].map((p) => ({
+    text: [...p.getElementsByTagNameNS(W, "t")].map((t) => t.textContent).join("").replace(/\s+/g, " ").trim(),
+    bullet: p.getElementsByTagNameNS(W, "numPr").length > 0,
+  })).filter((para) => para.text);
+
+  const body = doc.getElementsByTagNameNS(W, "body")[0];
+  const tables = body ? kids(body, "tbl") : [];
+  const meta = {};
+  const weeks = [];
+
+  tables.forEach((table) => {
+    const rows = kids(table, "tr").map((tr) => kids(tr, "tc").map(paragraphs));
+    const title = rows.flat(2).map((para) => para.text).find((text) => /status report|weekly/i.test(text)) || "";
+    const range = title.match(/(\d{1,2})\s*\/\s*(\d{1,2})\s*-\s*(\d{1,2})\s*\/\s*(\d{1,2})/);
+    const week = { label: `Week ${weeks.length + 1}${range ? ` (${range[1]}/${range[2]} – ${range[3]}/${range[4]})` : ""}`, rows: [], range };
+    let section = null;
+
+    rows.forEach((cells) => {
+      if (cells.length < 2) return;
+      const label = cells[0].map((para) => para.text).join(" ").trim();
+      const values = cells.slice(1).flat();
+      const key = label.toLowerCase().replace(/[’']/g, "'").replace(/\s+/g, " ").trim();
+      if (label) {
+        section = DOCX_SECTIONS.find((item) => item.pattern.test(key)) || null;
+        if (!section) {
+          const metaKey = DOCX_META[key];
+          const value = values.map((para) => para.text).join(" ").trim();
+          if (metaKey) {
+            if (metaKey !== "skip" && value) meta[metaKey] = value;
+          } else if (value) {
+            /* A one-line item with its own status: "Dashboard Demo: Completed". */
+            week.rows.push({ tab: week.label, task: label, statusText: value, owner: "", comments: "", date: "", domain: "" });
+          }
+          return;
+        }
+      }
+      if (!section) return;
+      values.forEach((para) => {
+        week.rows.push({
+          tab: week.label,
+          task: para.text.replace(/[.\s]+$/, ""),
+          statusText: section.status,
+          owner: "",
+          comments: section.key === "done" ? "" : para.text,
+          date: "",
+          domain: "",
+          section: section.key,
+        });
+      });
+    });
+    if (week.rows.length) weeks.push(week);
+  });
+
+  if (!weeks.length) throw new Error("no weekly-report tables found in this document");
+
+  /* Completion date = the week's last day; the year comes from the kick-off date. */
+  const yearMatch = String(meta.kickoff || meta.start || "").match(/(20\d{2})/);
+  const year = yearMatch ? yearMatch[1] : String(new Date().getFullYear());
+  weeks.forEach((week) => {
+    if (!week.range) return;
+    /* "27/2 - 7/2" is a typo for 7/3: an end before the start rolls into the next month. */
+    let endMonth = Number(week.range[4]);
+    const [startDay, startMonth, endDay] = [Number(week.range[1]), Number(week.range[2]), Number(week.range[3])];
+    if (endMonth < startMonth || (endMonth === startMonth && endDay < startDay)) endMonth = startMonth === 12 ? 1 : startMonth + 1;
+    const end = `${year}-${String(endMonth).padStart(2, "0")}-${String(endDay).padStart(2, "0")}`;
+    week.rows.forEach((row) => { if (row.section === "done") row.date = end; });
+  });
+
+  importState.kind = "docx";
+  importState.meta = meta;
+  importState.docWeeks = weeks;
+  importState.workbook = { SheetNames: weeks.map((week) => week.label) };
+  importState.tab = "*";
+  importState.headers = [];
+  importState.mapping = {};
+  prepareImportRows();
+}
+
 /* ---- the dialog ---- */
+
+/* What the Word report says about the project, shown above the rows so the person can check the
+   project they are importing into matches (name, platforms, dates). Read-only. */
+function docxMetaHtml() {
+  const meta = importState.meta || {};
+  const project = state.projects.find((item) => item.id === importState.projectId) || {};
+  const items = [
+    ["Project", meta.name], ["Status", meta.status], ["Platforms", meta.platforms],
+    ["Kick-off", meta.kickoff], ["Go-live", meta.goLive],
+  ].filter(([, value]) => value);
+  const wanted = mentionedPlatforms(meta.platforms || "");
+  const have = (project.platforms || []).map((name) => String(name).toLowerCase());
+  const missing = wanted.filter((name) => !have.includes(name === "rest api" ? "rest api" : name));
+  return `
+    <div class="import-meta">
+      ${items.map(([label, value]) => `<span><span class="muted">${label}</span> ${escapeHtml(value)}</span>`).join("")}
+    </div>
+    ${missing.length ? `<p class="import-warning">The report lists ${escapeHtml(missing.join(", "))}, which this project's
+      Integration Scope does not include — add ${missing.length === 1 ? "it" : "them"} there first so those tasks exist to import into.</p>` : ""}`;
+}
 
 function renderImportStep() {
   const body = document.getElementById("importBody");
@@ -10648,12 +10918,13 @@ function renderImportStep() {
   if (!importState.workbook) {
     apply.hidden = true;
     body.innerHTML = `
-      <p class="muted import-intro">Upload your existing weekly report — download it from Google Sheets with
-        <strong>File → Download → Microsoft Excel (.xlsx)</strong> or CSV. Any layout works: it only needs a
-        column of task names and a column of statuses. Nothing changes until you press Apply.</p>
+      <p class="muted import-intro">Upload your existing weekly report:
+        <strong>Google Docs</strong> → File → Download → <strong>Microsoft Word (.docx)</strong>, or
+        <strong>Google Sheets</strong> → File → Download → <strong>Microsoft Excel (.xlsx)</strong> / CSV.
+        Nothing changes until you press Apply.</p>
       <label class="import-drop">
-        <input type="file" id="importFile" accept=".xlsx,.xls,.csv" />
-        <span>Choose a .xlsx or .csv file</span>
+        <input type="file" id="importFile" accept=".docx,.xlsx,.xls,.csv" />
+        <span>Choose a .docx, .xlsx or .csv file</span>
       </label>
       <p class="muted import-status"></p>`;
     body.querySelector("#importFile").addEventListener("change", (event) => {
@@ -10671,7 +10942,8 @@ function renderImportStep() {
       </select>
     </label>`;
 
-  const ready = importState.mapping.task && importState.mapping.status;
+  const isDoc = importState.kind === "docx";
+  const ready = isDoc || (importState.mapping.task && importState.mapping.status);
   const rows = importState.rows;
   const counts = { matched: 0, check: 0, skipped: 0 };
   importState.matches.forEach((match) => {
@@ -10690,7 +10962,7 @@ function renderImportStep() {
     return `
       <tr class="${match.value === "skip" ? "is-skipped" : ""}">
         <td>${badge}</td>
-        <td><strong>${escapeHtml(row.task)}</strong>${row.domain ? `<br><span class="muted">${escapeHtml(row.domain)}</span>` : ""}</td>
+        <td><strong>${escapeHtml(row.task)}</strong>${row.domain ? `<br><span class="muted">${escapeHtml(row.domain)}</span>` : ""}${isDoc && importState.tab === "*" ? `<br><span class="muted">${escapeHtml(row.tab)}</span>` : ""}</td>
         <td>${escapeHtml(row.statusText || "—")}${status ? `<br><span class="muted">→ ${escapeHtml(status.charAt(0).toUpperCase() + status.slice(1))}</span>` : row.statusText ? `<br><span class="muted">→ unchanged</span>` : ""}</td>
         <td>${escapeHtml(row.owner || "—")}</td>
         <td class="import-comment">${escapeHtml(row.comments || "")}</td>
@@ -10702,15 +10974,15 @@ function renderImportStep() {
     <div class="import-toolbar">
       <span class="muted">${escapeHtml(importState.fileName || "")}</span>
       ${tabs.length > 1 ? `
-        <label class="import-map-field">Tab
+        <label class="import-map-field">${isDoc ? "Weeks" : "Tab"}
           <select id="importTab">
+            <option value="*" ${importState.tab === "*" ? "selected" : ""}>${isDoc ? `All ${tabs.length} weeks (later weeks win)` : "All tabs (later tabs win)"}</option>
             ${tabs.map((tab) => `<option value="${escapeHtml(tab)}" ${importState.tab === tab ? "selected" : ""}>${escapeHtml(tab)}</option>`).join("")}
-            <option value="*" ${importState.tab === "*" ? "selected" : ""}>All tabs (later tabs win)</option>
           </select>
         </label>` : ""}
       <button type="button" id="importRestart" class="ghost-button small-button">Choose another file</button>
     </div>
-    <div class="import-map">${IMPORT_FIELDS.map(fieldSelect).join("")}</div>
+    ${isDoc ? docxMetaHtml() : `<div class="import-map">${IMPORT_FIELDS.map(fieldSelect).join("")}</div>`}
     ${ready ? `
       <p class="import-counts">
         <span class="import-badge is-ok">${counts.matched} matched</span>
@@ -10720,7 +10992,7 @@ function renderImportStep() {
       </p>
       <div class="import-table-wrap">
         <table class="import-table">
-          <thead><tr><th></th><th>In the sheet</th><th>Status</th><th>Owner</th><th>Comments</th><th>Apply to</th></tr></thead>
+          <thead><tr><th></th><th>${isDoc ? "In the report" : "In the sheet"}</th><th>Status</th><th>Owner</th><th>Comments</th><th>Apply to</th></tr></thead>
           <tbody>${previewRows || `<tr><td colspan="6" class="muted">No rows with a task name under the header.</td></tr>`}</tbody>
         </table>
       </div>` : `<p class="muted">Choose which columns hold the <strong>Task</strong> and the <strong>Status</strong> to see the preview.</p>`}`;
@@ -10764,6 +11036,14 @@ function applyImport() {
 
   const update = (task, row) => {
     const status = mapImportStatus(row.statusText);
+    /* Completed is final (the app's rule): a later week's "next" or "blocked" line that happens
+       to mention a finished task does not reopen it, and a second "completed" keeps the date the
+       work was first done. Applies to tasks completed in the app before the import too. */
+    if (task.status === "completed") {
+      if (status === "completed" && !task.date && row.date) task.date = row.date;
+      touched.add(task.id);
+      return;
+    }
     if (status) {
       task.status = status;
       if (status === "completed") {
@@ -10797,7 +11077,9 @@ function applyImport() {
 
     const list = value.startsWith("title:")
       ? targets.filter((target) => target.words === value.slice(6))
-      : [byId.get(value)].filter(Boolean);
+      : value.startsWith("ids:")
+        ? value.slice(4).split(",").map((id) => byId.get(id)).filter(Boolean)
+        : [byId.get(value)].filter(Boolean);
     list.forEach((target) => update(target.task, row));
   });
 

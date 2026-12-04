@@ -13,8 +13,8 @@ Project: `dkiqptehifzxwejsduhy` — URL and publishable key are already in `supa
 
 The database enforces all of it (row-level security in `supabase/schema.sql`); the app only
 hides what someone cannot do. Anyone listed in `bootstrap_admins` (stuti.khare@webengage.com)
-becomes admin on first sign-in. Managers are assigned **by email** in **Settings → Managers &
-roles** (admin only) — this works before the person has ever signed in, and removing them makes
+becomes admin on first sign-in. People are listed and given a role **by email** in **Settings → People &
+roles** (admin only: Team member, Manager or Admin) — this works before the person has ever signed in, and removing them makes
 them a Team member again. Everyone not listed is a Team member. The first three managers
 (Shaharyar Zaidi, Pritesh Burngule, Sachin Padikkala) are seeded by `schema.sql`.
 

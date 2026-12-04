@@ -84,9 +84,9 @@ insert into public.bootstrap_admins (email) values ('stuti.khare@webengage.com')
 on conflict (email) do nothing;
 alter table public.bootstrap_admins enable row level security;
 
--- Roles assigned by email, by the admin (Settings → Managers). Works before the person has
--- ever signed in: handle_new_user reads it at sign-up, and a trigger below applies changes
--- to anyone already signed in. No row = Team member.
+-- Roles assigned by email, by the admin (Settings → People & roles). Works before the person has
+-- ever signed in: handle_new_user reads it at sign-up, and assign_role() applies changes to
+-- anyone already signed in. People with no row are Team members too; listing them is optional.
 create table if not exists public.wr_role_assignments (
   email       text primary key,
   role        text not null check (role in ('admin', 'manager', 'user')),
@@ -194,14 +194,21 @@ drop policy if exists "projects select" on public.wr_projects;
 drop policy if exists "projects insert" on public.wr_projects;
 drop policy if exists "projects update" on public.wr_projects;
 drop policy if exists "projects delete" on public.wr_projects;
+-- The policies read the row's own owner_id rather than calling can_read_project(id) etc.,
+-- which look the row up in this same table. That lookup cannot see a row the current statement
+-- is inserting, so "insert … returning" (what the app does) failed for every non-admin with
+-- "new row violates row-level security policy" (found Dec 2026: a Team member's new project
+-- never saved). Admins were unaffected because is_admin() needs no lookup.
 create policy "projects select" on public.wr_projects for select to authenticated
-  using (public.can_read_project(id));
+  using (owner_id = auth.uid() or public.my_role() in ('admin', 'manager')
+         or public.share_access(id) is not null);
 create policy "projects insert" on public.wr_projects for insert to authenticated
   with check (owner_id = auth.uid());
 create policy "projects update" on public.wr_projects for update to authenticated
-  using (public.can_edit_project(id)) with check (public.can_edit_project(id));
+  using (owner_id = auth.uid() or public.is_admin() or public.share_access(id) = 'edit')
+  with check (owner_id = auth.uid() or public.is_admin() or public.share_access(id) = 'edit');
 create policy "projects delete" on public.wr_projects for delete to authenticated
-  using (public.owns_project(id));
+  using (owner_id = auth.uid() or public.is_admin());
 
 -- Shares: the owner (or admin) manages them; a person can see the shares naming them.
 drop policy if exists "shares select" on public.wr_project_shares;
@@ -351,18 +358,29 @@ begin
     raise exception 'only company addresses can be given a role';
   end if;
 
-  if new_role = 'user' then
-    delete from public.wr_role_assignments where email = addr;
-  else
-    insert into public.wr_role_assignments (email, role, updated_at, updated_by)
-    values (addr, new_role, now(), public.my_email())
-    on conflict (email) do update set role = excluded.role, updated_at = now(), updated_by = excluded.updated_by;
-  end if;
+  -- Team members are listed too (added ahead of their first sign-in); remove_role() unlists.
+  insert into public.wr_role_assignments (email, role, updated_at, updated_by)
+  values (addr, new_role, now(), public.my_email())
+  on conflict (email) do update set role = excluded.role, updated_at = now(), updated_by = excluded.updated_by;
 
   update public.profiles set role = new_role where email = addr;
 end;
 $$;
 grant execute on function public.assign_role(text, text) to authenticated;
+
+-- Take someone off the list: they become (or stay) a Team member.
+create or replace function public.remove_role(target_email text)
+returns void language plpgsql security definer set search_path = public as $$
+declare addr text := lower(trim(target_email));
+begin
+  if not public.is_admin() then raise exception 'only an admin may change roles'; end if;
+  if addr = public.my_email() then raise exception 'you cannot remove your own admin role'; end if;
+  delete from public.wr_role_assignments where email = addr;
+  update public.profiles set role = 'user'
+  where email = addr and email not in (select lower(email) from public.bootstrap_admins);
+end;
+$$;
+grant execute on function public.remove_role(text) to authenticated;
 
 -- Everyone with a role other than Team member, signed in yet or not (admin only).
 create or replace function public.list_role_assignments()
