@@ -7030,6 +7030,58 @@ function flattenTasksForReport(tasks) {
   return rows;
 }
 
+/* Report order (Dec 2026): a week's tasks are stored in working order — carried-over tasks first,
+   arrivals at the end — which scattered one phase / domain over several blocks of the report
+   table. The report groups them instead: phases in plan order, each domain's tasks together in
+   plan order (Website, Android, iOS ...), and inside a domain the tasks with a Completed On date
+   first, earliest first, then the rest as stored. Only the report is reordered; the stored
+   week (and the edit screen) keep their own order. */
+const REPORT_PHASE_ORDER = ["Kickoff", "Data Model", "Staging Deployment", "Production Deployment",
+  "Use-Cases", "Training and Use-Cases", "Go Live"];
+/* Domains in plan order, so Website, Android and iOS sit together under each phase. */
+const REPORT_DOMAIN_ORDER = ["All", "Website", "Web App", "Android", "iOS", "Communication Channels",
+  "Rest API", "CRM"];
+
+/* Phase / domain names are typed by people too, so "Staging deployment " and "Staging Deployment"
+   are the same group. */
+function reportKey(value) {
+  return String(value || "").trim().replace(/\s+/g, " ").toLowerCase();
+}
+
+function sortReportRows(rows) {
+  const rankIn = (list) => (value) => {
+    const known = list.findIndex((name) => reportKey(name) === reportKey(value));
+    return known === -1 ? list.length : known;
+  };
+  const phaseRank = rankIn(REPORT_PHASE_ORDER);
+  const domainRank = rankIn(REPORT_DOMAIN_ORDER);
+  const phaseSeen = new Map();
+  const domainSeen = new Map();
+  rows.forEach((row, index) => {
+    const phase = reportKey(row.phase);
+    const domain = `${phase}||${reportKey(row.domain)}`;
+    if (!phaseSeen.has(phase)) phaseSeen.set(phase, index);
+    if (!domainSeen.has(domain)) domainSeen.set(domain, index);
+  });
+  return rows
+    .map((row, index) => ({ row, index }))
+    .sort((a, b) => {
+      const pa = reportKey(a.row.phase);
+      const pb = reportKey(b.row.phase);
+      if (pa !== pb) return (phaseRank(pa) - phaseRank(pb)) || (phaseSeen.get(pa) - phaseSeen.get(pb));
+      const da = reportKey(a.row.domain);
+      const db = reportKey(b.row.domain);
+      if (da !== db) {
+        return (domainRank(da) - domainRank(db))
+          || (domainSeen.get(`${pa}||${da}`) - domainSeen.get(`${pb}||${db}`));
+      }
+      if (a.row.date && b.row.date && a.row.date !== b.row.date) return a.row.date < b.row.date ? -1 : 1;
+      if (Boolean(a.row.date) !== Boolean(b.row.date)) return a.row.date ? -1 : 1;
+      return a.index - b.index;
+    })
+    .map((item) => item.row);
+}
+
 /* Merge equal, adjacent cells vertically. Phase groups on its own; Domain groups within a
    phase, so a domain repeated under two phases does not merge across the boundary. */
 function withScopeSpans(rows) {
@@ -7042,8 +7094,8 @@ function withScopeSpans(rows) {
     return { first, span };
   });
 
-  const phases = runs((row) => row.phase || "");
-  const domains = runs((row) => `${row.phase || ""}||${row.domain || ""}`);
+  const phases = runs((row) => reportKey(row.phase));
+  const domains = runs((row) => `${reportKey(row.phase)}||${reportKey(row.domain)}`);
 
   return rows.map((row, index) => ({
     ...row,
@@ -7398,7 +7450,7 @@ function toReportWeek(update, tag, weekNumber) {
     label: update.templateLabel || "",
     statusTag: update.statusTag || "not started",
     tag,
-    rows: withScopeSpans(flattenTasksForReport(update.tasks)),
+    rows: withScopeSpans(sortReportRows(flattenTasksForReport(update.tasks))),
   };
 }
 

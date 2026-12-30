@@ -955,3 +955,9 @@ alone.
 - If you add/rename a top-level asset file, update the `ASSETS` array in `sw.js` and bump `CACHE_NAME`, or the service worker will serve stale/missing files.
 
 RTK usage instructions live in the workspace-level `CLAUDE.md` (`../CLAUDE.md`) — always prefix shell commands with `rtk` per those instructions.
+
+**Report row order** (`sortReportRows`, applied in `toReportWeek`, so the view, email HTML and
+text all follow it): phases in `REPORT_PHASE_ORDER` (unknown phases after, by first appearance),
+each phase's domains grouped together in `REPORT_DOMAIN_ORDER` (plan order; unknown after, by first appearance; names compared trimmed and case-insensitive via `reportKey`, also in `withScopeSpans`), and within a domain dated rows
+first (Completed On, earliest first), then undated rows in stored order. Stored week order and the
+edit screen are untouched — they keep the "arrivals go to the end" rule.
