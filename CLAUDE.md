@@ -961,3 +961,11 @@ text all follow it): phases in `REPORT_PHASE_ORDER` (unknown phases after, by fi
 each phase's domains grouped together in `REPORT_DOMAIN_ORDER` (plan order; unknown after, by first appearance; names compared trimmed and case-insensitive via `reportKey`, also in `withScopeSpans`), and within a domain dated rows
 first (Completed On, earliest first), then undated rows in stored order. Stored week order and the
 edit screen are untouched — they keep the "arrivals go to the end" rule.
+
+**Week marked Completed completes its tasks** (Dec 2026, asked for): choosing Completed in a week's
+status select (on `change` only — a select fires `input` too, which would ask twice) confirms,
+then sets every open task and sub-task in that week to completed with Completed On = today; tasks
+already completed keep their date. Each goes through `removeLaterCopies`, like a single task
+does. Cancel still sets the week's status and leaves the tasks alone. Carried rows from earlier
+weeks are not touched — they belong to their own week.
+

@@ -12377,6 +12377,33 @@ function handleReportsIndexInput(event) {
 
   if (weekField) {
     update[weekField] = field.value;
+    /* Week marked Completed → its open tasks are completed too, dated the day it was marked
+       (Dec 2026, asked for). Tasks already completed keep their own date. Confirmed first,
+       since it rewrites many rows at once; Cancel still sets the week's status. */
+    /* `change` only: a select fires `input` and `change` for one pick, which would ask twice. */
+    if (weekField === "statusTag" && field.value === "completed" && event.type === "change") {
+      const open = (update.tasks || []).filter((task) => task.status !== "completed");
+      if (open.length && confirm(`Mark all ${open.length} open task${open.length === 1 ? "" : "s"} in this week as completed, with Completed On today?`)) {
+        const today = toInputDate(new Date());
+        open.forEach((task) => {
+          task.status = "completed";
+          if (!task.date) task.date = today;
+          (task.subtasks || []).forEach((sub) => {
+            if (sub.status === "completed") return;
+            sub.status = "completed";
+            if (!sub.date) sub.date = today;
+          });
+          uiState.keepCarried.delete(task.id);
+          removeLaterCopies(task, update.projectId);
+        });
+        saveState();
+        stampProjectActivity(update.projectId);
+        renderReportsIndex(nodes.reportsIndexProject.value);
+        setReportRowsOpenState();
+        showAppSuccess(`${open.length} task${open.length === 1 ? "" : "s"} marked completed.`);
+        return;
+      }
+    }
     saveState();
     refreshReportRowSummary(update);
     flashInlineSaved(update);
